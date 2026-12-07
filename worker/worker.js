@@ -962,6 +962,72 @@ async function listarBackups(env) {
   return itens.sort((a, b) => b.arquivo.localeCompare(a.arquivo));
 }
 
+/* ---------- agente do WhatsApp (Bruna) ----------
+   POST /api/agente/pedidos                  → cria pedido a partir de ref + cor + tamanho (dá baixa no estoque)
+   GET  /api/agente/pedidos/:id              → status, total e pagamentos do pedido
+   POST /api/agente/pedidos/:id/pagamentos   → registra pagamento confirmado pelo gateway
+   GET  /api/agente/cupons/:codigo           → confere cupom ativo e devolve o desconto (%) */
+
+const AGENTE = { id: 'agente', nome: 'Bruna (agente)', papel: 'vendedor' };
+
+async function rotaAgente(rota, metodo, corpo, env, ctx) {
+  if (rota === '/api/agente/pedidos' && metodo === 'POST') {
+    const cupom = String(corpo.cupom || '').trim().toUpperCase().replace(/\s+/g, '').slice(0, 24);
+    let desconto = 0;
+    if (cupom) {
+      const c = await env.DB.prepare('SELECT desconto FROM cupons WHERE codigo = ? AND ativo = 1').bind(cupom).first();
+      if (!c) return erro('Cupom ' + cupom + ' não encontrado ou inativo.', 404);
+      desconto = Number(c.desconto) || 0;
+    }
+
+    const bruto = Array.isArray(corpo.itens) ? corpo.itens : [];
+    if (!bruto.length) return erro('Adicione ao menos uma peça ao pedido.');
+    const itens = [];
+    for (const it of bruto) {
+      const ref = String(it.ref || '').trim().toUpperCase();
+      const cor = String(it.cor || '').trim();
+      const p = await env.DB.prepare(
+        `SELECT id, preco, nome FROM produtos
+          WHERE arquivado = 0 AND UPPER(ref) = ? AND (UPPER(cor_cod) = UPPER(?) OR LOWER(cor) = LOWER(?))
+          LIMIT 1`
+      ).bind(ref, cor, cor).first();
+      if (!p) return erro('Peça ' + ref + ' na cor ' + cor + ' não encontrada no estoque.', 404);
+      const valor = desconto ? Math.round(p.preco * (1 - desconto / 100) * 100) / 100 : 0;
+      itens.push({ produtoId: p.id, tam: String(it.tam || '').trim().toUpperCase(), qtd: it.qtd || 1, valor });
+    }
+
+    const r = await criarPedido({
+      cliente: corpo.cliente, telefone: corpo.telefone, pagamento: corpo.pagamento, obs: corpo.obs,
+      cupom, origem: corpo.origem, codigoSite: corpo.codigoSite, status: 'aguardando', itens
+    }, env, AGENTE);
+    if (r.ok) { const d = await r.clone().json(); ctx.waitUntil(enviarCompraSePago(env, d.id)); }
+    return r;
+  }
+
+  const m = rota.match(/^\/api\/agente\/pedidos\/([^/]+)(\/pagamentos)?$/);
+  if (m && !m[2] && metodo === 'GET') {
+    const p = await env.DB.prepare(
+      'SELECT id, numero, status, total, itens, pagamentos, cliente, pagamento FROM pedidos WHERE id = ?'
+    ).bind(m[1]).first();
+    if (!p) return erro('Pedido não encontrado.', 404);
+    return json({ ...p, itens: JSON.parse(p.itens || '[]'), pagamentos: lerPagamentos(p) });
+  }
+  if (m && m[2] && metodo === 'POST') {
+    const r = await registrarPagamento(m[1], corpo, env, AGENTE);
+    if (r.ok) ctx.waitUntil(enviarCompraSePago(env, m[1]));
+    return r;
+  }
+
+  const c = rota.match(/^\/api\/agente\/cupons\/([^/]+)$/);
+  if (c && metodo === 'GET') {
+    const codigo = decodeURIComponent(c[1]).toUpperCase();
+    const cup = await env.DB.prepare('SELECT codigo, desconto FROM cupons WHERE codigo = ? AND ativo = 1').bind(codigo).first();
+    return cup ? json({ ok: true, codigo: cup.codigo, desconto: cup.desconto }) : erro('Cupom não encontrado ou inativo.', 404);
+  }
+
+  return erro('Rota do agente não encontrada.', 404);
+}
+
 /* ---------- roteador ---------- */
 
 export default {
@@ -1003,6 +1069,16 @@ export default {
         const resp = json({ atualizado: agora(), produtos: out });
         resp.headers.set('Cache-Control', 'public, max-age=60');
         return responder(resp);
+      }
+
+      // Bruna (agente do WhatsApp): rotas próprias, protegidas pelo segredo AGENTE_TOKEN
+      if (rota.startsWith('/api/agente/')) {
+        if (!env.AGENTE_TOKEN || req.headers.get('X-Agente-Token') !== env.AGENTE_TOKEN) {
+          return responder(erro('Não autorizado.', 401));
+        }
+        await garantirEsquema(env);
+        const r = await rotaAgente(rota, req.method, corpo, env, ctx);
+        return responder(r);
       }
 
       // site: cliente tocou em "Finalizar pelo WhatsApp"
