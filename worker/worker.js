@@ -1150,6 +1150,13 @@ async function listarBackups(env) {
                                                  alertas: [ { ref, nome, cor, corCod, tam, qtd,
                                                               estoque, mensagem } ] }
                                                (estoque null = tamanho não existe nesta peça)
+   POST /api/agente/pedidos/:id/confirmar   → confirma um rascunho: vira pedido 'aguardando'
+                                               (ou 'pago' com { pago: true }) e DÁ BAIXA no estoque,
+                                               atômico. Corpo opcional: { cliente, telefone,
+                                               pagamento, pago }. Falta de estoque recusa (409)
+                                               sem baixar nada e o rascunho fica. Confirmar um
+                                               pedido já confirmado é idempotente: devolve
+                                               jaConfirmado: true sem baixar de novo.
    GET  /api/agente/pedidos/:id              → status, total e pagamentos do pedido
    POST /api/agente/pedidos/:id/pagamentos   → registra pagamento confirmado pelo gateway
    GET  /api/agente/cupons/:codigo           → confere cupom ativo e devolve o desconto (%) */
@@ -1285,6 +1292,42 @@ async function criarPedidoAgente(corpo, env, ctx, rascunho) {
   return json({ ...d, itens: itensGravados, alertas });
 }
 
+/* Confirma um rascunho do agente dando baixa (fluxo do Telegram: a pessoa
+   diz "confirmado" após a prévia). Reaproveita criarPedido na edição do
+   rascunho: conferência de estoque e baixa atômica com guarda são as mesmas
+   do front. Já confirmado devolve o pedido sem baixar de novo. */
+async function confirmarPedidoAgente(id, corpo, env, ctx) {
+  const p = await env.DB.prepare('SELECT * FROM pedidos WHERE id = ?').bind(id).first();
+  if (!p) return erro('Pedido não encontrado.', 404);
+  if (p.status === 'cancelado') return erro('Pedido cancelado não pode ser confirmado.', 409);
+  if (p.status === 'excluido') return erro('Este rascunho foi excluído.', 409);
+  let itens = [];
+  try { itens = JSON.parse(p.itens || '[]'); } catch (e) { /* mantém vazio */ }
+  if (p.status !== 'rascunho')
+    return json({ ok: true, id: p.id, numero: p.numero, status: p.status, total: p.total,
+                  cliente: p.cliente, pagamento: p.pagamento, itens, jaConfirmado: true });
+
+  const r = await criarPedido({
+    cliente: String(corpo.cliente || p.cliente || '').trim(),
+    telefone: corpo.telefone || p.telefone || '',
+    pagamento: String(corpo.pagamento || p.pagamento || '').trim(),
+    obs: p.obs || '', cupom: p.cupom || '', origem: p.origem || '',
+    status: corpo.pago ? 'pago' : 'aguardando',
+    descontoTipo: p.desconto_tipo || '', descontoPct: p.desconto_pct || 0,
+    descontoValor: p.desconto_valor || 0,
+    itens: itens.map(i => ({ produtoId: i.produtoId, tam: i.tam, qtd: i.qtd,
+                             valorBase: i.unitBase != null ? i.unitBase : i.unit }))
+  }, env, AGENTE, id);
+  if (!r.ok) return r;
+  const d = await r.clone().json();
+  ctx.waitUntil(enviarCompraSePago(env, id));
+  const gravado = await env.DB.prepare('SELECT itens, cliente, pagamento FROM pedidos WHERE id = ?').bind(id).first();
+  let itensGravados = [];
+  try { itensGravados = JSON.parse((gravado && gravado.itens) || '[]'); } catch (e) { /* mantém vazio */ }
+  return json({ ...d, cliente: gravado ? gravado.cliente : '', pagamento: gravado ? gravado.pagamento : '',
+                itens: itensGravados, jaConfirmado: false });
+}
+
 async function rotaAgente(rota, metodo, corpo, env, ctx, params) {
   if (rota === '/api/agente/produtos' && metodo === 'GET')
     return buscarProdutosAgente(params || new URLSearchParams(), env);
@@ -1294,6 +1337,9 @@ async function rotaAgente(rota, metodo, corpo, env, ctx, params) {
 
   if (rota === '/api/agente/pedidos/rascunho' && metodo === 'POST')
     return criarPedidoAgente(corpo, env, ctx, true);
+
+  const mc = rota.match(/^\/api\/agente\/pedidos\/([^/]+)\/confirmar$/);
+  if (mc && metodo === 'POST') return confirmarPedidoAgente(mc[1], corpo, env, ctx);
 
   const m = rota.match(/^\/api\/agente\/pedidos\/([^/]+)(\/pagamentos)?$/);
   if (m && !m[2] && metodo === 'GET') {

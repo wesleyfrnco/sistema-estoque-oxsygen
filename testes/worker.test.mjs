@@ -304,6 +304,7 @@ r = await reqAgente('/api/agente/pedidos/rascunho', { metodo:'POST', corpo:{
   itens:[{ ref:'F3001', cor:'Azul', tam:'P', qtd:1 }] } });
 ok('rascunho com cupom aplica o desconto do cupom: 88 - 10% = 79,20',
   r.status === 200 && r.dados.total === 79.20 && estoque('p4','P') === 2);
+const rascCupomId = r.dados.id;
 
 // rascunho acima do estoque e com tamanho inexistente: cria, mas alerta
 r = await reqAgente('/api/agente/pedidos/rascunho', { metodo:'POST', corpo:{
@@ -312,6 +313,7 @@ r = await reqAgente('/api/agente/pedidos/rascunho', { metodo:'POST', corpo:{
 ok('rascunho acima do estoque é criado sem baixar',
   r.status === 200 && r.dados.status === 'rascunho' && estoque('p5','M') === 1 &&
   movsPedido(r.dados.id).length === 0);
+const rascSemEstoqueId = r.dados.id;
 ok('alertas apontam estoque insuficiente e tamanho inexistente',
   r.dados.alertas.length === 2 &&
   r.dados.alertas[0].ref === 'F6001' && r.dados.alertas[0].estoque === 1 &&
@@ -327,6 +329,32 @@ ok('rascunho com cor inexistente recusado nomeando a peça',
   r.status === 404 && /F3001/.test(r.dados.erro) && /185/.test(r.dados.erro));
 ok('rascunho recusado não gravou nada',
   um('SELECT COUNT(*) AS n FROM pedidos').n === pedidosAntes && estoque('p4','M') === 6);
+
+// confirmar rascunho do agente: baixa uma vez, mantém desconto e total
+r = await reqAgente('/api/agente/pedidos/' + rascAgenteId + '/confirmar', { metodo:'POST', corpo:{ cliente:'Elizangela' } });
+ok('confirmar rascunho baixa o estoque e vira aguardando',
+  r.status === 200 && r.dados.status === 'aguardando' && r.dados.jaConfirmado === false &&
+  r.dados.total === 158.40 && estoque('p4','M') === 4 &&
+  pedidoDb(rascAgenteId).status === 'aguardando' && movsPedido(rascAgenteId).length === 1);
+// confirmar de novo é idempotente: não baixa outra vez
+r = await reqAgente('/api/agente/pedidos/' + rascAgenteId + '/confirmar', { metodo:'POST', corpo:{} });
+ok('confirmar repetido não baixa de novo',
+  r.status === 200 && r.dados.jaConfirmado === true && estoque('p4','M') === 4 &&
+  movsPedido(rascAgenteId).length === 1);
+// confirmar como pago registra o pagamento e baixa
+r = await reqAgente('/api/agente/pedidos/' + rascCupomId + '/confirmar', { metodo:'POST', corpo:{ pago:true, pagamento:'Pix' } });
+ok('confirmar como pago baixa e registra pagamento',
+  r.status === 200 && r.dados.status === 'pago' && estoque('p4','P') === 1 &&
+  JSON.parse(pedidoDb(rascCupomId).pagamentos).length === 1);
+// confirmar sem estoque: recusa sem baixar nada e o rascunho fica
+r = await reqAgente('/api/agente/pedidos/' + rascSemEstoqueId + '/confirmar', { metodo:'POST', corpo:{ cliente:'Elizangela' } });
+ok('confirmar sem estoque recusa sem baixar nada',
+  (r.status === 409 || r.status === 404) && /insuficiente|não encontrado/i.test(r.dados.erro) &&
+  estoque('p5','M') === 1 && pedidoDb(rascSemEstoqueId).status === 'rascunho' &&
+  movsPedido(rascSemEstoqueId).length === 0);
+// confirmar pedido inexistente: 404
+r = await reqAgente('/api/agente/pedidos/naoexiste/confirmar', { metodo:'POST', corpo:{} });
+ok('confirmar pedido inexistente é 404', r.status === 404);
 
 // 3) entrada sem nota em lote: peça nova com vários tamanhos + soma em existente
 r = await req('/api/entrada-sem-nota', { metodo:'POST', corpo:{
