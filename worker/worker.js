@@ -1117,47 +1117,229 @@ async function listarBackups(env) {
   return itens.sort((a, b) => b.arquivo.localeCompare(a.arquivo));
 }
 
-/* ---------- agente do WhatsApp (Bruna) ----------
-   POST /api/agente/pedidos                  → cria pedido a partir de ref + cor + tamanho (dá baixa no estoque)
+/* ---------- agente do WhatsApp/Telegram (Bruna) ----------
+   Todas protegidas pelo header X-Agente-Token (env.AGENTE_TOKEN).
+
+   GET  /api/agente/produtos?ref=<ref>&busca=<texto>   (busca aceita também ?q=)
+        → valida peça/cor/tamanho e sugere alternativas reais. Pelo menos um
+          dos parâmetros é obrigatório; com os dois, valem os dois (E).
+          ref: referência exata, sem diferenciar maiúsculas (devolve todas as
+          cores da referência). busca: texto contido em nome, cor, ref ou
+          código da cor, sem diferenciar maiúsculas nem acentos.
+          Resposta: { produtos: [ { ref, nome, cor, corCod, preco,
+          tamanhos: { P: qtd, M: qtd, ... } } ] } — só peças não arquivadas,
+          estoque atual por tamanho (0 = tamanho existe, sem estoque),
+          ordenado por ref e código da cor, no máximo 30. Nada encontrado
+          devolve lista vazia (200), não erro.
+   POST /api/agente/pedidos                  → cria pedido confirmado a partir de ref + cor + tamanho
+                                               (dá baixa no estoque). Corpo: { cliente, telefone,
+                                               pagamento, obs, origem, cupom, codigoSite,
+                                               itens: [ { ref, cor (código ou nome), tam, qtd } ] }
+   POST /api/agente/pedidos/rascunho         → mesmo corpo do POST acima, mas cria pedido 'rascunho':
+                                               SEM baixa de estoque, sem pagamento e sem evento CAPI.
+                                               Cliente pode vir vazio. Aceita desconto manual opcional
+                                               sobre o valor das peças (depois do cupom, se houver):
+                                               descontoTipo 'pct' + descontoPct, ou descontoTipo 'valor'
+                                               + descontoValor (mesmos nomes que o sistema já usa).
+                                               Ref/cor inexistente recusa nomeando a peça e nada é gravado.
+                                               Quantidade acima do estoque (ou tamanho inexistente) NÃO
+                                               bloqueia o rascunho — a confirmação no sistema é que
+                                               bloqueia — mas vem listada em `alertas` na resposta:
+                                               { ok, id, numero, status: 'rascunho', total, subtotal,
+                                                 descontoValor, itens: [ ...resolvidos... ],
+                                                 alertas: [ { ref, nome, cor, corCod, tam, qtd,
+                                                              estoque, mensagem } ] }
+                                               (estoque null = tamanho não existe nesta peça)
+   POST /api/agente/pedidos/:id/confirmar   → confirma um rascunho: vira pedido 'aguardando'
+                                               (ou 'pago' com { pago: true }) e DÁ BAIXA no estoque,
+                                               atômico. Corpo opcional: { cliente, telefone,
+                                               pagamento, pago }. Falta de estoque recusa (409)
+                                               sem baixar nada e o rascunho fica. Confirmar um
+                                               pedido já confirmado é idempotente: devolve
+                                               jaConfirmado: true sem baixar de novo.
    GET  /api/agente/pedidos/:id              → status, total e pagamentos do pedido
    POST /api/agente/pedidos/:id/pagamentos   → registra pagamento confirmado pelo gateway
    GET  /api/agente/cupons/:codigo           → confere cupom ativo e devolve o desconto (%) */
 
 const AGENTE = { id: 'agente', nome: 'Bruna (agente)', papel: 'vendedor' };
 
-async function rotaAgente(rota, metodo, corpo, env, ctx) {
-  if (rota === '/api/agente/pedidos' && metodo === 'POST') {
-    const cupom = String(corpo.cupom || '').trim().toUpperCase().replace(/\s+/g, '').slice(0, 24);
-    let desconto = 0;
-    if (cupom) {
-      const c = await env.DB.prepare('SELECT desconto FROM cupons WHERE codigo = ? AND ativo = 1').bind(cupom).first();
-      if (!c) return erro('Cupom ' + cupom + ' não encontrado ou inativo.', 404);
-      desconto = Number(c.desconto) || 0;
-    }
+/* minúsculas e sem acento, mantendo letras e números (para busca da Bruna) */
+const normalizarBusca = s => String(s || '').normalize('NFD')
+  .replace(/[̀-ͯ]/g, '').toLowerCase().trim();
 
-    const bruto = Array.isArray(corpo.itens) ? corpo.itens : [];
-    if (!bruto.length) return erro('Adicione ao menos uma peça ao pedido.');
-    const itens = [];
-    for (const it of bruto) {
-      const ref = String(it.ref || '').trim().toUpperCase();
-      const cor = String(it.cor || '').trim();
-      const p = await env.DB.prepare(
-        `SELECT id, preco, nome FROM produtos
-          WHERE arquivado = 0 AND UPPER(ref) = ? AND (UPPER(cor_cod) = UPPER(?) OR LOWER(cor) = LOWER(?))
-          LIMIT 1`
-      ).bind(ref, cor, cor).first();
-      if (!p) return erro('Peça ' + ref + ' na cor ' + cor + ' não encontrada no estoque.', 404);
-      const valor = desconto ? Math.round(p.preco * (1 - desconto / 100) * 100) / 100 : 0;
-      itens.push({ produtoId: p.id, tam: String(it.tam || '').trim().toUpperCase(), qtd: it.qtd || 1, valor });
-    }
+async function buscarProdutosAgente(params, env) {
+  const ref = String(params.get('ref') || '').trim();
+  const busca = String(params.get('busca') || params.get('q') || '').trim();
+  if (!ref && !busca)
+    return erro('Informe ?ref=<referência> ou ?busca=<texto> para buscar produtos.');
+  const refNorm = normalizarBusca(ref);
+  const buscaNorm = normalizarBusca(busca);
 
-    const r = await criarPedido({
-      cliente: corpo.cliente, telefone: corpo.telefone, pagamento: corpo.pagamento, obs: corpo.obs,
-      cupom, origem: corpo.origem, codigoSite: corpo.codigoSite, status: 'aguardando', itens
-    }, env, AGENTE);
-    if (r.ok) { const d = await r.clone().json(); ctx.waitUntil(enviarCompraSePago(env, d.id)); }
+  const [prodRes, varRes] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT id, ref, nome, cor, cor_cod, preco FROM produtos
+        WHERE arquivado = 0 ORDER BY ref, cor_cod, cor, nome`),
+    env.DB.prepare('SELECT produto_id, tam, qtd FROM variacoes ORDER BY produto_id, ordem, tam')
+  ]);
+  const tamanhosPorProduto = new Map();
+  for (const v of varRes.results || []) {
+    if (!tamanhosPorProduto.has(v.produto_id)) tamanhosPorProduto.set(v.produto_id, {});
+    tamanhosPorProduto.get(v.produto_id)[v.tam] = v.qtd;
+  }
+
+  const produtos = (prodRes.results || [])
+    .filter(p => !refNorm || normalizarBusca(p.ref) === refNorm)
+    .filter(p => !buscaNorm || [p.nome, p.cor, p.ref, p.cor_cod]
+      .some(campo => normalizarBusca(campo).includes(buscaNorm)))
+    .slice(0, 30)
+    .map(p => ({
+      ref: p.ref || '', nome: p.nome, cor: p.cor || '', corCod: p.cor_cod || '',
+      preco: p.preco, tamanhos: tamanhosPorProduto.get(p.id) || {}
+    }));
+  return json({ produtos });
+}
+
+/* Resolve ref+cor de cada item e cria o pedido da Bruna. Confirmado
+   (rascunho=false) é o fluxo de sempre: status 'aguardando', com baixa.
+   Rascunho reaproveita criarPedido com status 'rascunho' (sem baixa, sem
+   pagamento, sem CAPI, cliente pode vir vazio) e devolve `alertas` de
+   estoque/tamanho para a Bruna avisar antes de o Wesley confirmar. */
+async function criarPedidoAgente(corpo, env, ctx, rascunho) {
+  const cupom = String(corpo.cupom || '').trim().toUpperCase().replace(/\s+/g, '').slice(0, 24);
+  let desconto = 0;
+  if (cupom) {
+    const c = await env.DB.prepare('SELECT desconto FROM cupons WHERE codigo = ? AND ativo = 1').bind(cupom).first();
+    if (!c) return erro('Cupom ' + cupom + ' não encontrado ou inativo.', 404);
+    desconto = Number(c.desconto) || 0;
+  }
+
+  const bruto = Array.isArray(corpo.itens) ? corpo.itens : [];
+  if (!bruto.length) return erro('Adicione ao menos uma peça ao pedido.');
+  const itens = [];
+  const resolvidos = [];
+  for (const it of bruto) {
+    const ref = String(it.ref || '').trim().toUpperCase();
+    const cor = String(it.cor || '').trim();
+    const p = await env.DB.prepare(
+      `SELECT id, preco, nome, cor, cor_cod, ref FROM produtos
+        WHERE arquivado = 0 AND UPPER(ref) = ? AND (UPPER(cor_cod) = UPPER(?) OR LOWER(cor) = LOWER(?))
+        LIMIT 1`
+    ).bind(ref, cor, cor).first();
+    if (!p) return erro('Peça ' + ref + ' na cor ' + cor + ' não encontrada no estoque.', 404);
+    const valor = desconto ? Math.round(p.preco * (1 - desconto / 100) * 100) / 100 : 0;
+    const tam = String(it.tam || '').trim().toUpperCase();
+    const qtd = it.qtd || 1;
+    itens.push({ produtoId: p.id, tam, qtd, valor });
+    resolvidos.push({ produto: p, tam, qtd: Math.max(0, parseInt(qtd, 10) || 0) });
+  }
+
+  const r = await criarPedido({
+    cliente: corpo.cliente, telefone: corpo.telefone, pagamento: corpo.pagamento, obs: corpo.obs,
+    cupom, origem: corpo.origem, codigoSite: corpo.codigoSite,
+    status: rascunho ? 'rascunho' : 'aguardando', itens,
+    // desconto manual só no rascunho; no confirmado o comportamento é o de sempre
+    ...(rascunho ? { descontoTipo: corpo.descontoTipo, descontoPct: corpo.descontoPct,
+                     descontoValor: corpo.descontoValor } : {})
+  }, env, AGENTE);
+  if (!r.ok) return r;
+  const d = await r.clone().json();
+  if (!rascunho) {
+    ctx.waitUntil(enviarCompraSePago(env, d.id));
     return r;
   }
+
+  // alertas: soma linhas repetidas da mesma peça/tamanho e confere o saldo
+  const ids = [...new Set(resolvidos.map(x => x.produto.id))];
+  const marcas = ids.map(() => '?').join(',');
+  const varRes = await env.DB.prepare(
+    `SELECT produto_id, tam, qtd FROM variacoes WHERE produto_id IN (${marcas}) ORDER BY ordem, tam`
+  ).bind(...ids).all();
+  const saldo = new Map(), tamanhosDe = new Map();
+  for (const v of varRes.results || []) {
+    saldo.set(v.produto_id + '|' + v.tam, v.qtd);
+    if (!tamanhosDe.has(v.produto_id)) tamanhosDe.set(v.produto_id, []);
+    tamanhosDe.get(v.produto_id).push(v.tam);
+  }
+  const pedidoPorChave = new Map();
+  for (const x of resolvidos) {
+    const chave = x.produto.id + '|' + x.tam;
+    const atual = pedidoPorChave.get(chave) || { ...x, qtd: 0 };
+    atual.qtd += x.qtd;
+    pedidoPorChave.set(chave, atual);
+  }
+  const alertas = [];
+  for (const x of pedidoPorChave.values()) {
+    const p = x.produto;
+    const base = { ref: p.ref || '', nome: p.nome, cor: p.cor || '', corCod: p.cor_cod || '',
+                   tam: x.tam, qtd: x.qtd };
+    const estoque = saldo.get(p.id + '|' + x.tam);
+    if (estoque === undefined) {
+      alertas.push({ ...base, estoque: null,
+        mensagem: 'Tamanho ' + x.tam + ' não existe em ' + p.nome + (p.cor ? ' ' + p.cor : '') +
+          ' (' + (p.ref || '') + ' ' + (p.cor_cod || '') + '). Tamanhos desta peça: ' +
+          ((tamanhosDe.get(p.id) || []).join(', ') || 'nenhum') + '.' });
+    } else if (x.qtd > estoque) {
+      alertas.push({ ...base, estoque,
+        mensagem: 'Estoque insuficiente: ' + p.nome + (p.cor ? ' ' + p.cor : '') +
+          ' (' + (p.ref || '') + ' ' + (p.cor_cod || '') + ') tamanho ' + x.tam +
+          ' tem ' + estoque + ' em estoque e o rascunho pede ' + x.qtd + '.' });
+    }
+  }
+
+  const gravado = await env.DB.prepare('SELECT itens FROM pedidos WHERE id = ?').bind(d.id).first();
+  let itensGravados = [];
+  try { itensGravados = JSON.parse((gravado && gravado.itens) || '[]'); } catch (e) { /* mantém vazio */ }
+  return json({ ...d, itens: itensGravados, alertas });
+}
+
+/* Confirma um rascunho do agente dando baixa (fluxo do Telegram: a pessoa
+   diz "confirmado" após a prévia). Reaproveita criarPedido na edição do
+   rascunho: conferência de estoque e baixa atômica com guarda são as mesmas
+   do front. Já confirmado devolve o pedido sem baixar de novo. */
+async function confirmarPedidoAgente(id, corpo, env, ctx) {
+  const p = await env.DB.prepare('SELECT * FROM pedidos WHERE id = ?').bind(id).first();
+  if (!p) return erro('Pedido não encontrado.', 404);
+  if (p.status === 'cancelado') return erro('Pedido cancelado não pode ser confirmado.', 409);
+  if (p.status === 'excluido') return erro('Este rascunho foi excluído.', 409);
+  let itens = [];
+  try { itens = JSON.parse(p.itens || '[]'); } catch (e) { /* mantém vazio */ }
+  if (p.status !== 'rascunho')
+    return json({ ok: true, id: p.id, numero: p.numero, status: p.status, total: p.total,
+                  cliente: p.cliente, pagamento: p.pagamento, itens, jaConfirmado: true });
+
+  const r = await criarPedido({
+    cliente: String(corpo.cliente || p.cliente || '').trim(),
+    telefone: corpo.telefone || p.telefone || '',
+    pagamento: String(corpo.pagamento || p.pagamento || '').trim(),
+    obs: p.obs || '', cupom: p.cupom || '', origem: p.origem || '',
+    status: corpo.pago ? 'pago' : 'aguardando',
+    descontoTipo: p.desconto_tipo || '', descontoPct: p.desconto_pct || 0,
+    descontoValor: p.desconto_valor || 0,
+    itens: itens.map(i => ({ produtoId: i.produtoId, tam: i.tam, qtd: i.qtd,
+                             valorBase: i.unitBase != null ? i.unitBase : i.unit }))
+  }, env, AGENTE, id);
+  if (!r.ok) return r;
+  const d = await r.clone().json();
+  ctx.waitUntil(enviarCompraSePago(env, id));
+  const gravado = await env.DB.prepare('SELECT itens, cliente, pagamento FROM pedidos WHERE id = ?').bind(id).first();
+  let itensGravados = [];
+  try { itensGravados = JSON.parse((gravado && gravado.itens) || '[]'); } catch (e) { /* mantém vazio */ }
+  return json({ ...d, cliente: gravado ? gravado.cliente : '', pagamento: gravado ? gravado.pagamento : '',
+                itens: itensGravados, jaConfirmado: false });
+}
+
+async function rotaAgente(rota, metodo, corpo, env, ctx, params) {
+  if (rota === '/api/agente/produtos' && metodo === 'GET')
+    return buscarProdutosAgente(params || new URLSearchParams(), env);
+
+  if (rota === '/api/agente/pedidos' && metodo === 'POST')
+    return criarPedidoAgente(corpo, env, ctx, false);
+
+  if (rota === '/api/agente/pedidos/rascunho' && metodo === 'POST')
+    return criarPedidoAgente(corpo, env, ctx, true);
+
+  const mc = rota.match(/^\/api\/agente\/pedidos\/([^/]+)\/confirmar$/);
+  if (mc && metodo === 'POST') return confirmarPedidoAgente(mc[1], corpo, env, ctx);
 
   const m = rota.match(/^\/api\/agente\/pedidos\/([^/]+)(\/pagamentos)?$/);
   if (m && !m[2] && metodo === 'GET') {
@@ -1232,7 +1414,7 @@ export default {
           return responder(erro('Não autorizado.', 401));
         }
         await garantirEsquema(env);
-        const r = await rotaAgente(rota, req.method, corpo, env, ctx);
+        const r = await rotaAgente(rota, req.method, corpo, env, ctx, url.searchParams);
         return responder(r);
       }
 
