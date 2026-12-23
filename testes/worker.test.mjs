@@ -250,6 +250,84 @@ r = await req('/api/agente/pedidos', { metodo:'POST', token:null,
 ok('Bruna cria pedido confirmado e baixa', r.status === 200 && estoque('p3','M') === 3 &&
   pedidoDb(r.dados.id).status === 'aguardando');
 
+// Bruna no Telegram: busca de produtos + pedido em rascunho
+const reqAgente = (rota, opcoes = {}) => req(rota, { token:null,
+  headers:{ 'X-Agente-Token':'token-agente-teste' }, ...opcoes });
+sql("INSERT INTO produtos (id,nome,cor,custo,preco,ref,cor_cod) VALUES ('p4','Short','Azul',40,88,'F3001','170')");
+sql("INSERT INTO produtos (id,nome,cor,custo,preco,ref,cor_cod) VALUES ('p5','Calça Flare','Vinho',68,150,'F6001','050')");
+sql("INSERT INTO produtos (id,nome,cor,custo,preco,ref,cor_cod,arquivado) VALUES ('p6','Short','Verde',40,88,'F3001','999',1)");
+sql("INSERT INTO variacoes (produto_id,tam,qtd,ordem) VALUES ('p4','P',2,0),('p4','M',6,1),('p5','M',1,0),('p6','M',10,0)");
+
+// busca por ref (minúscula) devolve as cores com tamanhos, estoque e preço; arquivada fica fora
+r = await reqAgente('/api/agente/produtos?ref=f3001');
+ok('busca por ref devolve cores, tamanhos, estoque e preço',
+  r.status === 200 && r.dados.produtos.length === 2 &&
+  r.dados.produtos[0].corCod === '003' && r.dados.produtos[0].cor === 'Preto' &&
+  r.dados.produtos[0].preco === 88 && r.dados.produtos[0].tamanhos.M === 3 &&
+  r.dados.produtos[1].corCod === '170' && r.dados.produtos[1].tamanhos.P === 2 &&
+  r.dados.produtos[1].tamanhos.M === 6);
+// busca por nome sem acento e por cor (também via ?q=)
+r = await reqAgente('/api/agente/produtos?busca=calca');
+ok('busca por nome sem acento encontra a peça',
+  r.status === 200 && r.dados.produtos.length === 1 && r.dados.produtos[0].nome === 'Calça Flare');
+r = await reqAgente('/api/agente/produtos?q=vinho');
+ok('busca por cor via ?q= encontra a peça',
+  r.status === 200 && r.dados.produtos.length === 1 && r.dados.produtos[0].ref === 'F6001');
+// ref inexistente: lista vazia, não erro; sem parâmetro: erro; sem token: 401
+r = await reqAgente('/api/agente/produtos?ref=ZZ999');
+ok('ref inexistente devolve lista vazia', r.status === 200 && r.dados.produtos.length === 0);
+r = await reqAgente('/api/agente/produtos');
+ok('busca sem ref nem texto é recusada', r.status === 400);
+r = await req('/api/agente/produtos?ref=F3001', { token:null });
+ok('busca sem token do agente é recusada', r.status === 401);
+
+// rascunho do agente: sem cliente, com desconto manual, sem baixar e sem pagamento
+r = await reqAgente('/api/agente/pedidos/rascunho', { metodo:'POST', corpo:{
+  cliente:'', pagamento:'Pix', obs:'foto manuscrita', origem:'recorrente',
+  descontoTipo:'pct', descontoPct:10,
+  itens:[{ ref:'F3001', cor:'170', tam:'M', qtd:2 }] } });
+ok('rascunho do agente criado com desconto de 10%: 176 - 17,60 = 158,40',
+  r.status === 200 && r.dados.status === 'rascunho' && r.dados.numero > 0 &&
+  r.dados.total === 158.40 && r.dados.alertas.length === 0);
+ok('rascunho do agente devolve itens resolvidos',
+  r.dados.itens.length === 1 && r.dados.itens[0].nome === 'Short' &&
+  r.dados.itens[0].cor === 'Azul' && r.dados.itens[0].tam === 'M' && r.dados.itens[0].qtd === 2);
+const rascAgenteId = r.dados.id;
+ok('rascunho do agente não baixou estoque nem gerou movimento/pagamento',
+  estoque('p4','M') === 6 && movsPedido(rascAgenteId).length === 0 &&
+  pedidoDb(rascAgenteId).status === 'rascunho' &&
+  JSON.parse(pedidoDb(rascAgenteId).pagamentos).length === 0);
+
+// rascunho com cupom e cor pelo nome
+r = await reqAgente('/api/agente/pedidos/rascunho', { metodo:'POST', corpo:{
+  cliente:'Cliente Telegram', cupom:'GABI10',
+  itens:[{ ref:'F3001', cor:'Azul', tam:'P', qtd:1 }] } });
+ok('rascunho com cupom aplica o desconto do cupom: 88 - 10% = 79,20',
+  r.status === 200 && r.dados.total === 79.20 && estoque('p4','P') === 2);
+
+// rascunho acima do estoque e com tamanho inexistente: cria, mas alerta
+r = await reqAgente('/api/agente/pedidos/rascunho', { metodo:'POST', corpo:{
+  itens:[{ ref:'F6001', cor:'050', tam:'M', qtd:5 },
+         { ref:'F3001', cor:'003', tam:'GG', qtd:1 }] } });
+ok('rascunho acima do estoque é criado sem baixar',
+  r.status === 200 && r.dados.status === 'rascunho' && estoque('p5','M') === 1 &&
+  movsPedido(r.dados.id).length === 0);
+ok('alertas apontam estoque insuficiente e tamanho inexistente',
+  r.dados.alertas.length === 2 &&
+  r.dados.alertas[0].ref === 'F6001' && r.dados.alertas[0].estoque === 1 &&
+  r.dados.alertas[0].qtd === 5 && /insuficiente/i.test(r.dados.alertas[0].mensagem) &&
+  r.dados.alertas[1].tam === 'GG' && r.dados.alertas[1].estoque === null &&
+  /não existe/i.test(r.dados.alertas[1].mensagem));
+
+// rascunho com cor inexistente (F3001 cor 185) é recusado nomeando a peça, sem gravar
+const pedidosAntes = um('SELECT COUNT(*) AS n FROM pedidos').n;
+r = await reqAgente('/api/agente/pedidos/rascunho', { metodo:'POST', corpo:{
+  itens:[{ ref:'F3001', cor:'185', tam:'M', qtd:1 }] } });
+ok('rascunho com cor inexistente recusado nomeando a peça',
+  r.status === 404 && /F3001/.test(r.dados.erro) && /185/.test(r.dados.erro));
+ok('rascunho recusado não gravou nada',
+  um('SELECT COUNT(*) AS n FROM pedidos').n === pedidosAntes && estoque('p4','M') === 6);
+
 // 3) entrada sem nota em lote: peça nova com vários tamanhos + soma em existente
 r = await req('/api/entrada-sem-nota', { metodo:'POST', corpo:{
   fornecedor:'Fornecedor X', obs:'compra sem nota',
