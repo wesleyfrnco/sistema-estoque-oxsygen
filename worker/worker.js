@@ -14,9 +14,12 @@
  *   DELETE /api/produtos/:id          → arquiva peça (dono)
  *   POST   /api/movimentos            → venda, entrada ou ajuste (atômico)
  *   DELETE /api/movimentos/:id        → desfaz movimento (dono)
- *   POST   /api/pedidos               → gera pedido com várias peças e dá baixa (atômico)
- *   POST   /api/pedidos/:id           → muda o status do pedido (cancelar devolve ao estoque, dono)
- *   PUT    /api/pedidos/:id           → edita o pedido (desfaz o antigo e grava o novo, atômico)
+ *   POST   /api/pedidos               → gera pedido com várias peças e dá baixa (atômico);
+ *                                        status 'rascunho' salva sem baixar nem reservar estoque
+ *   POST   /api/pedidos/:id           → muda o status do pedido (cancelar devolve ao estoque, dono;
+ *                                        rascunho só confirma pela edição/revisão, excluir usa 'excluido')
+ *   PUT    /api/pedidos/:id           → edita/confirma o pedido (desfaz o antigo e grava o novo, atômico)
+ *   POST   /api/entrada-sem-nota      → entrada de mercadoria em lote sem NF (dono, atômico)
  *   POST   /api/pedidos/:id/pagamentos      → registra um valor recebido (quitou → status pago)
  *   DELETE /api/pedidos/:id/pagamentos/:pid → remove um pagamento lançado errado (dono)
  *   (pedido pago, enviado ou entregue → manda Purchase à Meta pela API de Conversões, uma vez)
@@ -57,7 +60,10 @@ const COLUNAS_NOVAS = {
                ['origem', "TEXT DEFAULT ''"], ['pedido_id', "TEXT DEFAULT ''"]],
   produtos:   [['ref', "TEXT DEFAULT ''"], ['cor_cod', "TEXT DEFAULT ''"]],
   variacoes:  [['sku', "TEXT DEFAULT ''"], ['ean', "TEXT DEFAULT ''"]],
-  pedidos:    [['codigo_site', "TEXT DEFAULT ''"], ['capi', "TEXT DEFAULT ''"], ['pagamentos', "TEXT DEFAULT '[]'"]]
+  pedidos:    [['codigo_site', "TEXT DEFAULT ''"], ['capi', "TEXT DEFAULT ''"], ['pagamentos', "TEXT DEFAULT '[]'"],
+               ['desconto_tipo', "TEXT DEFAULT ''"], ['desconto_pct', 'REAL DEFAULT 0'],
+               ['desconto_valor', 'REAL DEFAULT 0']],
+  notas:      [['origem', "TEXT DEFAULT 'nf'"], ['obs', "TEXT DEFAULT ''"]]
 };
 
 const INDICES_NOVOS = [
@@ -175,7 +181,8 @@ async function lerEstado(env, usuario, limite) {
 
   let pedidosRes = { results: [] };
   try {
-    pedidosRes = await env.DB.prepare('SELECT * FROM pedidos ORDER BY ts DESC, numero DESC LIMIT 500').all();
+    pedidosRes = await env.DB.prepare(
+      "SELECT * FROM pedidos WHERE status <> 'excluido' ORDER BY ts DESC, numero DESC LIMIT 500").all();
   } catch (e) { /* migracao-pedidos.sql ainda não aplicada */ }
 
   // custo médio ponderado e último custo pago, a partir das entradas com custo
@@ -254,13 +261,16 @@ async function lerEstado(env, usuario, limite) {
   const pedidos = (pedidosRes.results || []).map(p => {
     let itens = [];
     try { itens = JSON.parse(p.itens || '[]'); } catch (e) { /* mantém vazio */ }
-    return { id: p.id, numero: p.numero, ts: p.ts, cliente: p.cliente, telefone: p.telefone || '',
+    return { id: p.id, numero: p.numero, ts: p.ts, cliente: p.cliente || '', telefone: p.telefone || '',
              cupom: p.cupom || '', origem: p.origem || '', pagamento: p.pagamento || '',
              status: p.status, obs: p.obs || '', itens, total: p.total, usuario: p.usuario || '',
+             descontoTipo: p.desconto_tipo || '', descontoPct: Number(p.desconto_pct) || 0,
+             descontoValor: Number(p.desconto_valor) || 0,
              codigoSite: p.codigo_site || '', capi: p.capi || '', pagamentos: lerPagamentos(p) };
   });
 
-  return { produtos, movimentos, cupons, pedidos, eu: { nome: usuario.nome, papel: usuario.papel } };
+  return { produtos, movimentos, cupons, pedidos, eu: { nome: usuario.nome, papel: usuario.papel },
+           recursos: { rascunhoPedido: true, descontoPedido: true, entradaSemNota: true } };
 }
 
 /* ---------- produtos ---------- */
@@ -419,7 +429,57 @@ function formatarTelefone(valor){
   return String(valor).trim();
 }
 
-const STATUS_PEDIDO = ['aguardando', 'pago', 'enviado', 'entregue', 'cancelado'];
+const STATUS_PEDIDO = ['rascunho', 'aguardando', 'pago', 'enviado', 'entregue', 'cancelado', 'excluido'];
+
+/* Desconto manual do pedido: aplicado sobre o valor atual das peças
+   (depois do cupom). A distribuição entre as linhas é proporcional e
+   fecha os centavos pelo maior resto, para total = subtotal - desconto. */
+function calcularDescontoPedido(linhas, corpo) {
+  const subtotalCentavos = linhas.reduce((s, l) => s + Math.round(l.valorBase * 100) * l.qtd, 0);
+  const tipoBruto = String(corpo.descontoTipo || '').trim().toLowerCase();
+  const pctBruto = Number(corpo.descontoPct);
+  const valorBruto = Number(corpo.descontoValor);
+  let tipo = '', pct = 0, descontoCentavos = 0;
+
+  if (tipoBruto === 'pct' || tipoBruto === 'percentual' || tipoBruto === '%') {
+    if (!isFinite(pctBruto) || pctBruto < 0 || pctBruto > 100)
+      return { erro: 'Desconto percentual inválido. Informe um valor entre 0% e 100%.' };
+    tipo = pctBruto > 0 ? 'pct' : '';
+    pct = pctBruto;
+    descontoCentavos = Math.round(subtotalCentavos * pct / 100);
+  } else if (tipoBruto === 'valor' || tipoBruto === 'reais' || tipoBruto === 'r$') {
+    if (!isFinite(valorBruto) || valorBruto < 0)
+      return { erro: 'Desconto em reais inválido. Informe um valor maior ou igual a zero.' };
+    descontoCentavos = Math.round(valorBruto * 100);
+    if (descontoCentavos > subtotalCentavos)
+      return { erro: 'O desconto é maior que o subtotal das peças. Confira o valor.' };
+    tipo = descontoCentavos > 0 ? 'valor' : '';
+    pct = subtotalCentavos ? Math.round(descontoCentavos / subtotalCentavos * 10000) / 100 : 0;
+  } else if (tipoBruto) {
+    return { erro: 'Tipo de desconto inválido. Use percentual ou valor em reais.' };
+  }
+
+  const alocacao = linhas.map((l, i) => {
+    const linhaCentavos = Math.round(l.valorBase * 100) * l.qtd;
+    const exato = subtotalCentavos ? descontoCentavos * linhaCentavos / subtotalCentavos : 0;
+    return { i, linhaCentavos, descontoCentavos: Math.floor(exato), resto: exato - Math.floor(exato) };
+  });
+  let restante = descontoCentavos - alocacao.reduce((s, a) => s + a.descontoCentavos, 0);
+  alocacao.slice().sort((a, b) => b.resto - a.resto || a.i - b.i).forEach(a => {
+    if (restante <= 0) return;
+    if (a.descontoCentavos < a.linhaCentavos) { a.descontoCentavos++; restante--; }
+  });
+
+  return {
+    tipo, pct, subtotalCentavos, descontoCentavos,
+    totalCentavos: subtotalCentavos - descontoCentavos,
+    linhas: alocacao.map(a => ({
+      subtotalCentavos: a.linhaCentavos,
+      descontoCentavos: a.descontoCentavos,
+      totalCentavos: a.linhaCentavos - a.descontoCentavos
+    }))
+  };
+}
 
 async function criarPedido(corpo, env, usuario, idEditar) {
   // na edição, o pedido antigo é desfeito (peças voltam ao estoque) e o novo é gravado no mesmo batch
@@ -428,6 +488,7 @@ async function criarPedido(corpo, env, usuario, idEditar) {
     antigo = await env.DB.prepare('SELECT * FROM pedidos WHERE id = ?').bind(idEditar).first();
     if (!antigo) return erro('Pedido não encontrado.', 404);
     if (antigo.status === 'cancelado') return erro('Pedido cancelado não pode ser editado.', 409);
+    if (antigo.status === 'excluido') return erro('Este rascunho foi excluído.', 409);
     movsAntigos = (await env.DB.prepare(
       "SELECT produto_id, tam, qtd FROM movimentos WHERE pedido_id = ? AND tipo = 'venda'"
     ).bind(idEditar).all()).results || [];
@@ -438,17 +499,27 @@ async function criarPedido(corpo, env, usuario, idEditar) {
     devolvido.set(k, (devolvido.get(k) || 0) + m.qtd);
   });
 
+  const querRascunho = corpo.status === 'rascunho';
+  const antigoEhRascunho = !!antigo && antigo.status === 'rascunho';
+  if (antigo && !antigoEhRascunho && querRascunho)
+    return erro('Pedido já confirmado não volta para rascunho. Cancele o pedido se ele não deve valer.', 409);
+  // Editando pedido confirmado, o status é o que já estava (muda no detalhe).
+  // Novo ou confirmando rascunho: aguardando/pago conforme a revisão.
+  const status = querRascunho ? 'rascunho'
+    : (antigo && !antigoEhRascunho) ? antigo.status
+    : (['aguardando', 'pago'].includes(corpo.status) ? corpo.status : 'aguardando');
+  const ehRascunho = status === 'rascunho';
+
   const cliente = String(corpo.cliente || '').trim().slice(0, 80);
-  if (!cliente) return erro('Informe o nome da cliente.');
+  if (!cliente && !ehRascunho) return erro('Informe o nome da cliente.');
   const telefone = formatarTelefone(String(corpo.telefone || '').slice(0, 30)).slice(0, 20);
   const pagamento = String(corpo.pagamento || '').trim().slice(0, 30);
   const obs = String(corpo.obs || '').trim().slice(0, 300);
-  const status = ['aguardando', 'pago'].includes(corpo.status) ? corpo.status : 'aguardando';
   const cupom = String(corpo.cupom || '').trim().toUpperCase().replace(/\s+/g, '').slice(0, 24);
   const ORIGENS_VALIDAS = ['trafego', 'organico', 'influencer', 'indicacao', 'recorrente', 'outro'];
   const origem = ORIGENS_VALIDAS.includes(corpo.origem) ? corpo.origem : '';
   const codigoSite = String(corpo.codigoSite || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
-  if (codigoSite) {
+  if (codigoSite && !ehRascunho) {
     if (!CODIGO_SITE.test(codigoSite)) return erro('Código do site inválido. Ele tem o formato OX seguido de 4 letras ou números, ex.: OX4K7P.');
     const co = await env.DB.prepare('SELECT codigo FROM checkouts WHERE codigo = ?').bind(codigoSite).first();
     if (!co) return erro('Código do site ' + codigoSite + ' não encontrado. Confira na mensagem da cliente.', 404);
@@ -458,16 +529,18 @@ async function criarPedido(corpo, env, usuario, idEditar) {
   if (!bruto.length) return erro('Adicione ao menos uma peça ao pedido.');
   if (bruto.length > 60) return erro('Pedido grande demais (máximo 60 linhas).');
 
-  // junta linhas repetidas da mesma peça e tamanho
+  // junta linhas repetidas da mesma peça e tamanho.
+  // valor/valorBase é o unitário antes do desconto manual (já com cupom,
+  // se houver); o unitário final é calculado aqui no servidor.
   const linhas = [];
   for (const l of bruto) {
     const produtoId = String(l.produtoId || '');
     const tam = String(l.tam || '').trim();
     const qtd = Math.max(0, parseInt(l.qtd, 10) || 0);
-    const valor = Math.max(0, Number(l.valor) || 0);
+    const valorBase = Math.max(0, Number(l.valorBase != null ? l.valorBase : l.valor) || 0);
     if (!produtoId || !tam || qtd < 1) return erro('Há uma peça sem tamanho ou quantidade no pedido.');
-    const igual = linhas.find(x => x.produtoId === produtoId && x.tam === tam && x.valor === valor);
-    if (igual) igual.qtd += qtd; else linhas.push({ produtoId, tam, qtd, valor });
+    const igual = linhas.find(x => x.produtoId === produtoId && x.tam === tam && x.valorBase === valorBase);
+    if (igual) igual.qtd += qtd; else linhas.push({ produtoId, tam, qtd, valorBase });
   }
 
   const ids = [...new Set(linhas.map(l => l.produtoId))];
@@ -482,16 +555,19 @@ async function criarPedido(corpo, env, usuario, idEditar) {
     [v.produto_id + '|' + v.tam, v.qtd + (devolvido.get(v.produto_id + '|' + v.tam) || 0)]));
   const comissaoPct = cupom && cupRes.results && cupRes.results[0] ? (cupRes.results[0].comissao || 0) : 0;
 
-  // confere o estoque antes de gravar (mensagem clara por peça)
+  // confere o estoque antes de gravar (mensagem clara por peça).
+  // Rascunho não baixa nem reserva: pode ficar acima do estoque atual,
+  // mas a confirmação passa por esta mesma conferência.
   const pedido = new Map();
   for (const l of linhas) {
     const p = produtos.get(l.produtoId);
     if (!p) return erro('Uma das peças do pedido não existe mais.', 404);
-    if (!saldo.has(l.produtoId + '|' + l.tam)) return erro('Tamanho ' + l.tam + ' não encontrado em ' + p.nome + '.', 404);
+    if (!saldo.has(l.produtoId + '|' + l.tam) && !ehRascunho)
+      return erro('Tamanho ' + l.tam + ' não encontrado em ' + p.nome + '.', 404);
     const chave = l.produtoId + '|' + l.tam;
     pedido.set(chave, (pedido.get(chave) || 0) + l.qtd);
   }
-  for (const [chave, qtd] of pedido) {
+  for (const [chave, qtd] of ehRascunho ? [] : pedido) {
     const [pid, tam] = chave.split('|');
     if (qtd > saldo.get(chave)) {
       const p = produtos.get(pid);
@@ -500,21 +576,32 @@ async function criarPedido(corpo, env, usuario, idEditar) {
     }
   }
 
+  // valorBase 0 significa "usa o preço de tabela" (contrato antigo/Bruna)
+  linhas.forEach(l => { if (!l.valorBase) l.valorBase = produtos.get(l.produtoId).preco; });
+  const desconto = calcularDescontoPedido(linhas, corpo);
+  if (desconto.erro) return erro(desconto.erro);
+
   const ts = antigo ? (corpo.ts || antigo.ts) : (corpo.ts || agora());
   const id = antigo ? antigo.id : novoId();
   const vendedor = antigo ? (antigo.usuario || usuario.nome) : usuario.nome;
-  let total = 0;
-  const itens = linhas.map(l => {
+  const itens = linhas.map((l, i) => {
     const p = produtos.get(l.produtoId);
-    const unit = l.valor || p.preco;
-    total += unit * l.qtd;
+    const calc = desconto.linhas[i];
     return { produtoId: p.id, nome: p.nome, cor: p.cor || '', ref: p.ref || '', tam: l.tam,
-             qtd: l.qtd, unit, unitCheio: p.preco };
+             qtd: l.qtd,
+             unit: calc.totalCentavos / (100 * l.qtd),
+             unitBase: l.valorBase,
+             unitCheio: p.preco,
+             subtotal: calc.subtotalCentavos / 100,
+             desconto: calc.descontoCentavos / 100,
+             total: calc.totalCentavos / 100 };
   });
-  total = Math.round(total * 100) / 100;
+  const total = desconto.totalCentavos / 100;
+  const descontoValor = desconto.descontoCentavos / 100;
 
   const parcelas = Math.min(24, Math.max(1, parseInt(corpo.parcelas, 10) || 1));
-  const pagamentosIniciais = (!antigo && status === 'pago')
+  const confirmandoComoPago = status === 'pago' && (!antigo || antigoEhRascunho);
+  const pagamentosIniciais = confirmandoComoPago
     ? [{ id: novoId(), ts: agora(), valor: total, forma: pagamento, parcelas, usuario: usuario.nome }] : [];
 
   const cmd = [];
@@ -525,19 +612,23 @@ async function criarPedido(corpo, env, usuario, idEditar) {
     cmd.push(
       env.DB.prepare('DELETE FROM movimentos WHERE pedido_id = ?').bind(id),
       env.DB.prepare(
-        `UPDATE pedidos SET ts = ?, cliente = ?, telefone = ?, cupom = ?, origem = ?, pagamento = ?, obs = ?,
-           itens = ?, total = ?, codigo_site = ? WHERE id = ?`
-      ).bind(ts, cliente, telefone, cupom, origem, pagamento, obs, JSON.stringify(itens), total, codigoSite, id)
+        `UPDATE pedidos SET ts = ?, cliente = ?, telefone = ?, cupom = ?, origem = ?, pagamento = ?, status = ?, obs = ?,
+           itens = ?, total = ?, codigo_site = ?, pagamentos = ?,
+           desconto_tipo = ?, desconto_pct = ?, desconto_valor = ? WHERE id = ?`
+      ).bind(ts, cliente, telefone, cupom, origem, pagamento, status, obs, JSON.stringify(itens), total, codigoSite,
+             antigoEhRascunho ? JSON.stringify(pagamentosIniciais) : (antigo.pagamentos || '[]'),
+             desconto.tipo, desconto.pct, descontoValor, id)
     );
   } else {
     cmd.push(env.DB.prepare(
-      `INSERT INTO pedidos (id, numero, ts, cliente, telefone, cupom, origem, pagamento, status, obs, itens, total, usuario, criado_em, codigo_site, pagamentos)
-       VALUES (?, (SELECT COALESCE(MAX(numero), 0) + 1 FROM pedidos), ?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      `INSERT INTO pedidos (id, numero, ts, cliente, telefone, cupom, origem, pagamento, status, obs, itens, total, usuario, criado_em, codigo_site, pagamentos,
+                            desconto_tipo, desconto_pct, desconto_valor)
+       VALUES (?, (SELECT COALESCE(MAX(numero), 0) + 1 FROM pedidos), ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
     ).bind(id, ts, cliente, telefone, cupom, origem, pagamento, status, obs, JSON.stringify(itens), total, usuario.nome, agora(), codigoSite,
-           JSON.stringify(pagamentosIniciais)));
+           JSON.stringify(pagamentosIniciais), desconto.tipo, desconto.pct, descontoValor));
   }
 
-  itens.forEach(it => {
+  if (!ehRascunho) itens.forEach(it => {
     const p = produtos.get(it.produtoId);
     // a guarda aborta o batch inteiro (rollback) se outra venda tirou o estoque nesse meio tempo
     cmd.push(
@@ -564,11 +655,12 @@ async function criarPedido(corpo, env, usuario, idEditar) {
     console.error('criarPedido:', msg);
     if (/no such (table|column)|has no column|no column named/i.test(msg))
       return erro('Estrutura do banco incompleta para pedidos. Detalhe: ' + msg.slice(0, 160), 500);
-    return erro('Não foi possível gerar o pedido (nada foi baixado do estoque). Detalhe: ' + msg.slice(0, 160), 500);
+    return erro('Não foi possível salvar o pedido (nada foi baixado do estoque). Detalhe: ' + msg.slice(0, 160), 500);
   }
 
   const n = await env.DB.prepare('SELECT numero FROM pedidos WHERE id = ?').bind(id).first();
-  return json({ ok: true, id, numero: n ? n.numero : null, total });
+  return json({ ok: true, id, numero: n ? n.numero : null, total, status,
+                subtotal: desconto.subtotalCentavos / 100, descontoValor });
 }
 
 async function mudarStatusPedido(idPedido, corpo, env, usuario) {
@@ -577,6 +669,18 @@ async function mudarStatusPedido(idPedido, corpo, env, usuario) {
   const p = await env.DB.prepare('SELECT id, status, total, pagamento, pagamentos FROM pedidos WHERE id = ?').bind(idPedido).first();
   if (!p) return erro('Pedido não encontrado.', 404);
   if (p.status === 'cancelado') return erro('Pedido cancelado não pode mudar de status.', 409);
+  if (p.status === 'excluido') return erro('Este rascunho foi excluído.', 409);
+  if (p.status === 'rascunho') {
+    // excluir mantém a linha (status interno) para o número não ser reutilizado
+    if (status === 'excluido' || status === 'cancelado') {
+      await env.DB.prepare("UPDATE pedidos SET status = 'excluido' WHERE id = ?").bind(idPedido).run();
+      return json({ ok: true, excluido: true });
+    }
+    if (status === 'rascunho') return json({ ok: true });
+    return erro('Rascunho ainda não baixou o estoque. Confirme pela revisão do pedido para dar baixa.', 409);
+  }
+  if (status === 'rascunho' || status === 'excluido')
+    return erro('Pedido já confirmado não volta para rascunho.', 409);
   if (p.status === status) return json({ ok: true });
 
   if (status !== 'cancelado') {
@@ -619,6 +723,8 @@ const somaPagamentos = pags => Math.round(pags.reduce((s, x) => s + (Number(x.va
 async function registrarPagamento(idPedido, corpo, env, usuario) {
   const p = await env.DB.prepare('SELECT id, status, total, pagamentos FROM pedidos WHERE id = ?').bind(idPedido).first();
   if (!p) return erro('Pedido não encontrado.', 404);
+  if (p.status === 'rascunho') return erro('Rascunho ainda não é pedido. Confirme o pedido antes de registrar pagamento.', 409);
+  if (p.status === 'excluido') return erro('Este rascunho foi excluído.', 409);
   if (p.status === 'cancelado') return erro('Pedido cancelado não recebe pagamento.', 409);
   const valor = Math.round((Number(corpo.valor) || 0) * 100) / 100;
   if (valor <= 0) return erro('Informe o valor recebido.');
@@ -637,6 +743,7 @@ async function registrarPagamento(idPedido, corpo, env, usuario) {
 async function removerPagamento(idPedido, idPag, env) {
   const p = await env.DB.prepare('SELECT id, status, total, pagamentos FROM pedidos WHERE id = ?').bind(idPedido).first();
   if (!p) return erro('Pedido não encontrado.', 404);
+  if (p.status === 'rascunho' || p.status === 'excluido') return erro('Rascunho não tem pagamentos.', 409);
   const pags = lerPagamentos(p).filter(x => x.id !== idPag);
   // se deixou de estar quitado e ainda não saiu, volta para aguardando
   const status = p.status === 'pago' && somaPagamentos(pags) < p.total - 0.009 ? 'aguardando' : p.status;
@@ -734,7 +841,7 @@ async function registrarCheckout(corpo, req, env) {
 // manda a compra para a Meta quando o pedido fica pago (uma vez por pedido)
 async function enviarCompra(env, idPedido) {
   const p = await env.DB.prepare('SELECT * FROM pedidos WHERE id = ?').bind(idPedido).first();
-  if (!p || p.status === 'cancelado' || String(p.capi || '').startsWith('ok')) return;
+  if (!p || ['cancelado', 'rascunho', 'excluido'].includes(p.status) || String(p.capi || '').startsWith('ok')) return;
   const co = p.codigo_site
     ? await env.DB.prepare('SELECT * FROM checkouts WHERE codigo = ?').bind(p.codigo_site).first() : null;
   if (!co && !String(p.telefone || '').replace(/\D/g, '')) return;   // sem como identificar a cliente
@@ -778,13 +885,32 @@ async function reajustarPrecos(corpo, env) {
   return json({ ok: true, alterados: r.meta.changes || 0 });
 }
 
-/* ---------- importação de NF-e ---------- */
+/* ---------- importação de NF-e e entrada sem nota em lote ----------
+   Mesmo motor: cria/soma peças, soma a grade e grava movimentos de
+   entrada com custo, tudo num batch atômico. Sem nota: sem chave de NF,
+   sem mapa_itens, validação estrita (linha inválida não lança nada) e
+   registro rastreável na tabela notas com chave própria. */
 
 async function importarNota(corpo, env, usuario) {
-  const chave = String(corpo.chave || '').replace(/\D/g, '').slice(0, 44);
+  const semNota = !!corpo.semNota;
+  const chave = semNota ? '' : String(corpo.chave || '').replace(/\D/g, '').slice(0, 44);
   const itens = Array.isArray(corpo.itens) ? corpo.itens : [];
-  if (!itens.length) return erro('A nota não tem itens para importar.');
-  if (itens.length > 300) return erro('Nota grande demais (máximo 300 itens).');
+  if (!itens.length) return erro(semNota ? 'Adicione ao menos uma peça à entrada.' : 'A nota não tem itens para importar.');
+  if (itens.length > 300) return erro(semNota ? 'Entrada grande demais (máximo 300 linhas).' : 'Nota grande demais (máximo 300 itens).');
+
+  if (semNota) {
+    for (let i = 0; i < itens.length; i++) {
+      const it = itens[i] || {};
+      const nome = String(it.nome || '').trim();
+      const tam = String(it.tam || '').trim();
+      const qtd = parseInt(it.qtd, 10) || 0;
+      if (!nome) return erro('Linha ' + (i + 1) + ' da entrada está sem nome da peça. Nada foi lançado.');
+      if (!tam) return erro('Peça "' + nome + '" está sem tamanho. Nada foi lançado.');
+      if (qtd < 1) return erro('Peça "' + nome + '" tamanho ' + tam + ' está sem quantidade. Nada foi lançado.');
+      if (!(Number(it.custo) >= 0) || !(Number(it.preco) >= 0))
+        return erro('Peça "' + nome + '" está com custo ou preço inválido. Nada foi lançado.');
+    }
+  }
 
   if (chave) {
     const ja = await env.DB.prepare('SELECT importada_em FROM notas WHERE chave = ?').bind(chave).first();
@@ -793,11 +919,14 @@ async function importarNota(corpo, env, usuario) {
 
   // uma única leitura; o resto é montado em memória e gravado num único batch (atômico)
   const existentes = (await env.DB.prepare(
-    'SELECT id, nome, cor, ref, cor_cod, preco FROM produtos WHERE arquivado = 0'
+    'SELECT id, nome, cor, ref, cor_cod, custo, preco FROM produtos WHERE arquivado = 0'
   ).all()).results || [];
-  const porRef = new Map(), porNome = new Map();
+  const porRef = new Map(), porNome = new Map(), porRefCor = new Map();
   existentes.forEach(p => {
-    if (p.ref) porRef.set(p.ref + '|' + (p.cor_cod || ''), p);
+    if (p.ref) {
+      porRef.set(p.ref + '|' + (p.cor_cod || ''), p);
+      porRefCor.set(p.ref + '|' + String(p.cor || '').toLowerCase(), p);
+    }
     porNome.set(String(p.nome).toLowerCase() + '|' + String(p.cor || '').toLowerCase(), p);
   });
 
@@ -822,6 +951,7 @@ async function importarNota(corpo, env, usuario) {
     validos++;
 
     let produto = (ref && porRef.get(ref + '|' + corCod))
+      || (ref && cor && porRefCor.get(ref + '|' + cor.toLowerCase()))
       || porNome.get(nome.toLowerCase() + '|' + cor.toLowerCase());
 
     if (!produto) {
@@ -829,18 +959,23 @@ async function importarNota(corpo, env, usuario) {
       cmd.push(env.DB.prepare(
         'INSERT INTO produtos (id, nome, cor, cor_hex, ref, cor_cod, custo, preco, minimo, arquivado) VALUES (?,?,?,?,?,?,?,?,1,0)'
       ).bind(id, nome, cor, it.corHex || '#DDD2CA', ref, corCod, custo, preco));
-      produto = { id, nome, cor, ref, cor_cod: corCod, preco };
-      if (ref) porRef.set(ref + '|' + corCod, produto);
+      produto = { id, nome, cor, ref, cor_cod: corCod, custo, preco };
+      if (ref) {
+        porRef.set(ref + '|' + corCod, produto);
+        porRefCor.set(ref + '|' + cor.toLowerCase(), produto);
+      }
       porNome.set(nome.toLowerCase() + '|' + cor.toLowerCase(), produto);
       tocados.add(id);
       criados++;
     } else if (!tocados.has(produto.id)) {
+      // sem nota, custo/preço zerados significam "não informado": preserva o cadastro
+      const custoNovo = semNota && !custo ? (produto.custo || 0) : custo;
       cmd.push(env.DB.prepare(
         `UPDATE produtos SET custo = ?, preco = ?,
            ref = CASE WHEN COALESCE(ref,'') = '' THEN ? ELSE ref END,
            cor_cod = CASE WHEN COALESCE(cor_cod,'') = '' THEN ? ELSE cor_cod END
          WHERE id = ?`
-      ).bind(custo, preco || produto.preco, ref, corCod, produto.id));
+      ).bind(custoNovo, preco || produto.preco, ref, corCod, produto.id));
       tocados.add(produto.id);
       atualizados++;
     }
@@ -853,12 +988,13 @@ async function importarNota(corpo, env, usuario) {
            ean = CASE WHEN excluded.ean <> '' THEN excluded.ean ELSE ean END`
       ).bind(produto.id, tam, qtd, ORDEM_TAM[tam] || 50, sku, ean),
       env.DB.prepare(
-        `INSERT INTO movimentos (id, ts, tipo, produto_id, nome, tam, qtd, unit, custo_unit, usuario)
-         VALUES (?,?,'entrada',?,?,?,?,0,?,?)`
-      ).bind(novoId(), ts, produto.id, produto.nome || nome, tam, qtd, custo, usuario.nome)
+        `INSERT INTO movimentos (id, ts, tipo, produto_id, nome, tam, qtd, unit, custo_unit, usuario, origem)
+         VALUES (?,?,'entrada',?,?,?,?,0,?,?,?)`
+      ).bind(novoId(), ts, produto.id, produto.nome || nome, tam, qtd, custo, usuario.nome,
+             semNota ? 'sem_nota' : 'nf')
     );
 
-    if (it.cprod) {
+    if (it.cprod && !semNota) {
       cmd.push(env.DB.prepare(
         `INSERT INTO mapa_itens (cprod, nome, cor, tam, visto_em) VALUES (?,?,?,?,?)
          ON CONFLICT(cprod) DO UPDATE SET nome = excluded.nome, cor = excluded.cor,
@@ -870,17 +1006,21 @@ async function importarNota(corpo, env, usuario) {
     valor += custo * qtd;
   }
 
-  if (!validos) return erro('Nenhum item válido para importar.');
+  if (!validos) return erro(semNota ? 'Nenhuma peça válida para lançar.' : 'Nenhum item válido para importar.');
 
-  if (chave) {
+  const registro = semNota ? 'SEM-NOTA-' + novoId() + novoId() : chave;
+  if (registro) {
     cmd.push(env.DB.prepare(
-      'INSERT INTO notas (chave, numero, emitente, itens, pecas, valor, importada_em, usuario) VALUES (?,?,?,?,?,?,?,?)'
-    ).bind(chave, String(corpo.numero || ''), String(corpo.emitente || ''),
-           validos, pecas, valor, agora(), usuario.nome));
+      'INSERT INTO notas (chave, numero, emitente, itens, pecas, valor, importada_em, usuario, origem, obs) VALUES (?,?,?,?,?,?,?,?,?,?)'
+    ).bind(registro, semNota ? 'sem nota' : String(corpo.numero || ''),
+           String(corpo.emitente || corpo.fornecedor || '').trim().slice(0, 120),
+           validos, pecas, Math.round(valor * 100) / 100, agora(), usuario.nome,
+           semNota ? 'sem_nota' : 'nf', String(corpo.obs || '').trim().slice(0, 300)));
   }
 
   await env.DB.batch(cmd);
-  return json({ ok: true, criados, atualizados, pecas, valor });
+  return json({ ok: true, criados, atualizados, pecas, valor: Math.round(valor * 100) / 100,
+                semNota, registro: registro || null });
 }
 
 /* ---------- equipe ---------- */
@@ -1202,6 +1342,11 @@ export default {
       if (rota === '/api/importar' && req.method === 'POST') {
         if (!ehDono(usuario)) return responder(erro('Só o dono importa notas.', 403));
         return responder(await importarNota(corpo, env, usuario));
+      }
+
+      if (rota === '/api/entrada-sem-nota' && req.method === 'POST') {
+        if (!ehDono(usuario)) return responder(erro('Só o dono lança entrada de mercadoria.', 403));
+        return responder(await importarNota(Object.assign({}, corpo, { semNota: true }), env, usuario));
       }
 
       if (rota === '/api/cupons' && req.method === 'POST') {
