@@ -122,6 +122,21 @@ const erro = (msg, status, h) => json({ erro: msg }, status || 400, h);
 const agora = () => new Date().toISOString();
 const novoId = () => crypto.randomUUID().replace(/-/g, '').slice(0, 16);
 
+/* Alguns XML de NF chegam com o texto já quebrado (ex.: "Calã‡a" em vez de
+   "Calça", "Macacãƒo" em vez de "Macacão"). Conserta as sequências conhecidas
+   na entrada para o nome não nascer quebrado no banco. */
+const QUEBRAS = [
+  ['ã‡', 'ç'], ['ãƒ', 'ã'], ['ã©', 'é'], ['ã­', 'í'], ['ã³', 'ó'], ['ã¡', 'á'],
+  ['ãª', 'ê'], ['ã´', 'ô'], ['ãº', 'ú'], ['ã§', 'ç'], ['Ã§', 'ç'], ['Ã£', 'ã'],
+  ['Ã©', 'é'], ['Ã­', 'í'], ['Ã³', 'ó'], ['Ã¡', 'á'], ['Ãª', 'ê'], ['Ã´', 'ô'],
+  ['Ãº', 'ú'], ['Ã‡', 'Ç'], ['Ãƒ', 'Ã'], ['Ã‰', 'É'], ['Ã“', 'Ó'], ['Ã', 'Á']
+];
+const textoLimpo = v => {
+  let t = String(v || '');
+  for (const [quebrado, certo] of QUEBRAS) t = t.split(quebrado).join(certo);
+  return t.trim();
+};
+
 async function hashPin(pin, env) {
   const dados = new TextEncoder().encode((env.SEGREDO || 'oxsygen') + ':' + String(pin));
   const buf = await crypto.subtle.digest('SHA-256', dados);
@@ -276,7 +291,7 @@ async function lerEstado(env, usuario, limite) {
 /* ---------- produtos ---------- */
 
 async function salvarProduto(corpo, env) {
-  const nome = String(corpo.nome || '').trim();
+  const nome = textoLimpo(corpo.nome);
   if (!nome) return erro('Informe o nome da peça.');
   const grade = Array.isArray(corpo.grade) ? corpo.grade.filter(g => String(g.tam || '').trim()) : [];
   if (!grade.length) return erro('Informe ao menos um tamanho.');
@@ -291,7 +306,7 @@ async function salvarProduto(corpo, env) {
   if (existe) {
     comandos.push(env.DB.prepare(
       'UPDATE produtos SET nome=?, cor=?, cor_hex=?, ref=?, custo=?, preco=?, minimo=? WHERE id=?'
-    ).bind(nome, corpo.cor || '', corpo.corHex || '#DDD2CA', ref,
+    ).bind(nome, textoLimpo(corpo.cor), corpo.corHex || '#DDD2CA', ref,
            Number(corpo.custo) || 0, Number(corpo.preco) || 0, Number(corpo.minimo) || 0, id));
   } else {
     comandos.push(env.DB.prepare(
@@ -901,7 +916,7 @@ async function importarNota(corpo, env, usuario) {
   if (semNota) {
     for (let i = 0; i < itens.length; i++) {
       const it = itens[i] || {};
-      const nome = String(it.nome || '').trim();
+      const nome = textoLimpo(it.nome);
       const tam = String(it.tam || '').trim();
       const qtd = parseInt(it.qtd, 10) || 0;
       if (!nome) return erro('Linha ' + (i + 1) + ' da entrada está sem nome da peça. Nada foi lançado.');
@@ -937,9 +952,9 @@ async function importarNota(corpo, env, usuario) {
   let criados = 0, atualizados = 0, pecas = 0, valor = 0, validos = 0;
 
   for (const it of itens) {
-    const nome = String(it.nome || '').trim();
+    const nome = textoLimpo(it.nome);
     const tam  = String(it.tam || '').trim().toUpperCase();
-    const cor  = String(it.cor || '').trim();
+    const cor  = textoLimpo(it.cor);
     const ref  = String(it.ref || '').trim().toUpperCase().slice(0, 30);
     const corCod = String(it.corCod || '').trim().toUpperCase().slice(0, 10);
     const sku  = String(it.sku || '').trim().slice(0, 40);

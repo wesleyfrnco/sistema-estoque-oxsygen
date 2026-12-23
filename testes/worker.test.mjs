@@ -287,6 +287,13 @@ r = await req('/api/entrada-sem-nota', { metodo:'POST', token:'tok-vend', corpo:
   itens:[{ nome:'X', cor:'Azul', tam:'M', qtd:1, custo:10, preco:22 }] } });
 ok('vendedor não lança entrada sem nota', r.status === 403);
 
+// nome quebrado vindo de XML (mojibake) é consertado na entrada
+r = await req('/api/entrada-sem-nota', { metodo:'POST', corpo:{
+  itens:[{ nome:'Calã‡a Teste', cor:'Preto', tam:'M', qtd:1, custo:10, preco:22 }] } });
+ok('nome quebrado consertado na entrada', r.status === 200 &&
+  !!um("SELECT id FROM produtos WHERE nome='Calça Teste'") &&
+  !um("SELECT id FROM produtos WHERE nome LIKE '%ã‡%'"));
+
 // importação de NF continua funcionando e recusa nota repetida
 const nota = { chave:'12345678901234567890123456789012345678901234', numero:'77', emitente:'Fornecedor NF',
   itens:[{ cprod:'F5001.M.003', ref:'F5001', corCod:'003', sku:'F5001.M.003', ean:'',
