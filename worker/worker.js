@@ -12,6 +12,7 @@
  *   GET    /api/estado                → produtos + movimentos + quem sou eu
  *   POST   /api/produtos              → cria ou atualiza peça (dono)
  *   DELETE /api/produtos/:id          → arquiva peça (dono)
+ *   GET    /api/produtos/:id/entradas → histórico de notas de entrada da peça (dono)
  *   POST   /api/movimentos            → venda, entrada ou ajuste (atômico)
  *   DELETE /api/movimentos/:id        → desfaz movimento (dono)
  *   POST   /api/pedidos               → gera pedido com várias peças e dá baixa (atômico);
@@ -57,7 +58,7 @@ const TABELAS_NOVAS = [
 
 const COLUNAS_NOVAS = {
   movimentos: [['unit_cheio', 'REAL DEFAULT 0'], ['cupom', "TEXT DEFAULT ''"], ['comissao_pct', 'REAL DEFAULT 0'],
-               ['origem', "TEXT DEFAULT ''"], ['pedido_id', "TEXT DEFAULT ''"]],
+               ['origem', "TEXT DEFAULT ''"], ['pedido_id', "TEXT DEFAULT ''"], ['nota_chave', "TEXT DEFAULT ''"]],
   produtos:   [['ref', "TEXT DEFAULT ''"], ['cor_cod', "TEXT DEFAULT ''"]],
   variacoes:  [['sku', "TEXT DEFAULT ''"], ['ean', "TEXT DEFAULT ''"]],
   pedidos:    [['codigo_site', "TEXT DEFAULT ''"], ['capi', "TEXT DEFAULT ''"], ['pagamentos', "TEXT DEFAULT '[]'"],
@@ -70,6 +71,7 @@ const INDICES_NOVOS = [
   'CREATE INDEX IF NOT EXISTS idx_movimentos_cupom ON movimentos(cupom)',
   'CREATE INDEX IF NOT EXISTS idx_movimentos_origem ON movimentos(origem)',
   'CREATE INDEX IF NOT EXISTS idx_movimentos_pedido ON movimentos(pedido_id)',
+  'CREATE INDEX IF NOT EXISTS idx_movimentos_produto ON movimentos(produto_id, tipo)',
   'CREATE INDEX IF NOT EXISTS idx_produtos_ref ON produtos(ref, cor_cod)',
   'CREATE UNIQUE INDEX IF NOT EXISTS idx_pedidos_numero ON pedidos(numero)',
   'CREATE INDEX IF NOT EXISTS idx_pedidos_ts ON pedidos(ts DESC)',
@@ -332,6 +334,62 @@ async function salvarProduto(corpo, env) {
 
   await env.DB.batch(comandos);
   return json({ ok: true, id });
+}
+
+/* Histórico de entradas de uma peça, uma linha por nota.
+   Entradas novas guardam a chave da nota. As antigas não guardavam: a nota é
+   deduzida pelo instante da importação ou, se não bater, pelo total de peças e
+   valor do lançamento. Sem correspondência única, volta sem identificação. */
+async function entradasDoProduto(idProduto, env) {
+  const [entradasRes, gruposRes, notasRes] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT ts, tam, qtd, custo_unit, usuario, origem, nota_chave FROM movimentos
+        WHERE produto_id = ? AND tipo = 'entrada' AND qtd > 0 ORDER BY ts DESC`).bind(idProduto),
+    env.DB.prepare(
+      `SELECT ts, SUM(qtd) AS pecas, ROUND(SUM(qtd * custo_unit), 2) AS valor FROM movimentos
+        WHERE tipo = 'entrada' AND COALESCE(nota_chave,'') = ''
+          AND ts IN (SELECT ts FROM movimentos WHERE produto_id = ? AND tipo = 'entrada')
+        GROUP BY ts`).bind(idProduto),
+    env.DB.prepare('SELECT chave, numero, emitente, pecas, valor, importada_em, usuario, origem, obs FROM notas')
+  ]);
+  const notas = notasRes.results || [];
+  const porChave = new Map(notas.map(n => [n.chave, n]));
+  const grupos = new Map((gruposRes.results || []).map(g => [g.ts, g]));
+
+  const deduzir = m => {
+    const candidatas = notas.filter(n => !m.origem || (n.origem || 'nf') === m.origem);
+    const perto = candidatas.filter(n => Math.abs(Date.parse(n.importada_em) - Date.parse(m.ts)) <= 10000);
+    if (perto.length === 1) return perto[0];
+    const g = grupos.get(m.ts);
+    // lançamento avulso de um tamanho não tem nota: só deduz pelo total quando a origem está gravada
+    const iguais = g && m.origem ? candidatas.filter(n => n.pecas === g.pecas && Math.abs(n.valor - g.valor) < 0.02) : [];
+    return iguais.length === 1 ? iguais[0] : null;
+  };
+
+  const linhas = new Map();
+  for (const m of (entradasRes.results || [])) {
+    const nota = m.nota_chave ? porChave.get(m.nota_chave) : deduzir(m);
+    const id = (nota ? nota.chave : 'avulsa|' + m.ts) + '|' + m.custo_unit;
+    let l = linhas.get(id);
+    if (!l) {
+      const origem = nota ? (nota.origem || 'nf') : (m.origem || 'avulsa');
+      linhas.set(id, l = {
+        ts: m.ts, origem,
+        numero: nota && origem === 'nf' ? (nota.numero || '') : '',
+        chave: nota && origem === 'nf' ? nota.chave : '',
+        fornecedor: nota ? (nota.emitente || '') : '', obs: nota ? (nota.obs || '') : '',
+        usuario: m.usuario || '', custo: m.custo_unit || 0, pecas: 0, grade: []
+      });
+    }
+    l.pecas += m.qtd;
+    const g = l.grade.find(x => x.tam === m.tam);
+    if (g) g.qtd += m.qtd; else l.grade.push({ tam: m.tam, qtd: m.qtd });
+  }
+  const ordem = ['PP', 'P', 'M', 'G', 'GG', 'XG', 'XGG', 'EG', 'U'];
+  const pos = t => { const i = ordem.indexOf(t); return i < 0 ? 50 : i; };
+  const entradas = [...linhas.values()];
+  entradas.forEach(l => { l.grade.sort((a, b) => pos(a.tam) - pos(b.tam)); l.total = Math.round(l.pecas * l.custo * 100) / 100; });
+  return json({ entradas });
 }
 
 /* ---------- movimentos ---------- */
@@ -947,6 +1005,7 @@ async function importarNota(corpo, env, usuario) {
 
   const ORDEM_TAM = { PP:1, P:2, M:3, G:4, GG:5, XG:6, XGG:7, EG:8, U:9 };
   const ts = corpo.ts || agora();
+  const registro = semNota ? 'SEM-NOTA-' + novoId() + novoId() : chave;
   const cmd = [];
   const tocados = new Set();
   let criados = 0, atualizados = 0, pecas = 0, valor = 0, validos = 0;
@@ -1003,10 +1062,10 @@ async function importarNota(corpo, env, usuario) {
            ean = CASE WHEN excluded.ean <> '' THEN excluded.ean ELSE ean END`
       ).bind(produto.id, tam, qtd, ORDEM_TAM[tam] || 50, sku, ean),
       env.DB.prepare(
-        `INSERT INTO movimentos (id, ts, tipo, produto_id, nome, tam, qtd, unit, custo_unit, usuario, origem)
-         VALUES (?,?,'entrada',?,?,?,?,0,?,?,?)`
+        `INSERT INTO movimentos (id, ts, tipo, produto_id, nome, tam, qtd, unit, custo_unit, usuario, origem, nota_chave)
+         VALUES (?,?,'entrada',?,?,?,?,0,?,?,?,?)`
       ).bind(novoId(), ts, produto.id, produto.nome || nome, tam, qtd, custo, usuario.nome,
-             semNota ? 'sem_nota' : 'nf')
+             semNota ? 'sem_nota' : 'nf', registro || '')
     );
 
     if (it.cprod && !semNota) {
@@ -1023,7 +1082,6 @@ async function importarNota(corpo, env, usuario) {
 
   if (!validos) return erro(semNota ? 'Nenhuma peça válida para lançar.' : 'Nenhum item válido para importar.');
 
-  const registro = semNota ? 'SEM-NOTA-' + novoId() + novoId() : chave;
   if (registro) {
     cmd.push(env.DB.prepare(
       'INSERT INTO notas (chave, numero, emitente, itens, pecas, valor, importada_em, usuario, origem, obs) VALUES (?,?,?,?,?,?,?,?,?,?)'
@@ -1475,6 +1533,11 @@ export default {
       if (rota === '/api/produtos' && req.method === 'POST') {
         if (!ehDono(usuario)) return responder(erro('Só o dono cadastra peças.', 403));
         return responder(await salvarProduto(corpo, env));
+      }
+
+      if (/^\/api\/produtos\/[^/]+\/entradas$/.test(rota) && req.method === 'GET') {
+        if (!ehDono(usuario)) return responder(erro('Só o dono vê o histórico de notas.', 403));
+        return responder(await entradasDoProduto(rota.split('/')[3], env));
       }
 
       if (rota.startsWith('/api/produtos/') && req.method === 'DELETE') {

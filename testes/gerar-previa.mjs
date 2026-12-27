@@ -53,6 +53,10 @@ window.fetch = async (url, cfg) => {
   const metodo = (cfg && cfg.method) || 'GET';
   const corpo = cfg && cfg.body ? JSON.parse(cfg.body) : {};
   if (rota.startsWith('/api/estado')) return respPrev(JSON.parse(JSON.stringify(estadoPrev)));
+  if (/\\/entradas$/.test(rota)) return respPrev({ entradas:[
+    { ts:'2026-12-08T14:00:00Z', origem:'nf', numero:'162088', fornecedor:'Fornecedor Exemplo Ltda', obs:'', custo:53.13, pecas:4, total:212.52, grade:[{tam:'P',qtd:1},{tam:'M',qtd:2},{tam:'G',qtd:1}] },
+    { ts:'2026-11-20T14:00:00Z', origem:'sem_nota', numero:'', fornecedor:'', obs:'reposição', custo:50, pecas:1, total:50, grade:[{tam:'M',qtd:1}] },
+    { ts:'2026-10-10T14:00:00Z', origem:'avulsa', numero:'', fornecedor:'', obs:'', custo:50, pecas:2, total:100, grade:[{tam:'G',qtd:2}] }] });
   if (rota === '/api/equipe') return respPrev({ equipe:[{ id:'dono1', nome:'Wesley (prévia)', papel:'dono', ativo:1 }] });
   if (rota === '/api/saude') return respPrev({ ok:true, instalado:true });
   if (rota === '/api/pedidos' && metodo === 'POST' || rota.startsWith('/api/pedidos/') && metodo === 'PUT') {

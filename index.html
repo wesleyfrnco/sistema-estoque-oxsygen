@@ -441,6 +441,12 @@ button.rank{
   background:var(--linho);border-radius:var(--raio-m);padding:15px 16px;
   margin-bottom:16px;font-size:14.5px;line-height:1.65;font-variant-numeric:tabular-nums;
 }
+.hist-notas{margin:0 0 16px}
+.hist-nota{border:1px solid var(--linho);border-radius:var(--raio-m);padding:12px 14px;margin-top:8px;font-size:13px;line-height:1.55}
+.hist-nota .hist-cab{display:flex;justify-content:space-between;gap:10px;font-size:14px}
+.hist-nota .hist-cab b{font-weight:500}
+.hist-nota .hist-cab b:last-child{white-space:nowrap;font-variant-numeric:tabular-nums}
+.hist-nota span{display:block;color:var(--tinta-suave);overflow-wrap:anywhere}
 .aviso-custo{font-size:12.5px;color:var(--tinta-suave);margin-top:8px;line-height:1.55}
 .aviso-custo.sobe{color:#7A5A10}
 
@@ -2292,6 +2298,31 @@ function blocoCustos(p){
   '</div>';
 }
 
+/* Histórico de notas de entrada: carrega dentro da própria folha, sem perder o que está sendo editado. */
+function htmlEntradas(lista){
+  if (!lista.length) return '<p class="nota" style="margin:8px 0 0">Nenhuma entrada registrada para esta peça.</p>';
+  return lista.map(e => {
+    const titulo = e.origem === 'nf' ? (e.numero ? 'NF '+esc(e.numero) : 'Nota fiscal não identificada')
+      : e.origem === 'sem_nota' ? 'Entrada sem nota' : 'Entrada avulsa';
+    return '<div class="hist-nota"><div class="hist-cab"><b>'+titulo+'</b><b>'+(e.custo ? brl(e.custo)+' /peça' : 'sem custo')+'</b></div>'+
+      '<span>'+new Date(e.ts).toLocaleDateString('pt-BR')+(e.fornecedor ? ' · '+esc(e.fornecedor) : '')+'</span>'+
+      '<span>'+e.grade.map(g => g.qtd+'x '+esc(g.tam)).join(' · ')+
+        ' · '+e.pecas+' peça'+(e.pecas === 1 ? '' : 's')+(e.custo ? ' · total '+brl(e.total) : '')+'</span>'+
+      (e.obs ? '<span>Obs: '+esc(e.obs)+'</span>' : '')+'</div>';
+  }).join('');
+}
+async function verEntradas(idProduto, botao){
+  const alvo = folha.querySelector('#histNotas');
+  if (alvo.innerHTML){ alvo.innerHTML = ''; botao.textContent = 'Ver notas de entrada'; return; }
+  botao.disabled = true;
+  try {
+    const r = await api('/api/produtos/'+encodeURIComponent(idProduto)+'/entradas');
+    alvo.innerHTML = htmlEntradas(r.entradas || []);
+    botao.textContent = 'Ocultar notas de entrada';
+  } catch(e){ toast(e.message); }
+  botao.disabled = false;
+}
+
 function formProduto(produto){
   const p = produto || { nome:'',cor:'',custo:'',preco:'',minimo:1,grade:[{tam:'P',qtd:0},{tam:'M',qtd:0},{tam:'G',qtd:0},{tam:'GG',qtd:0}] };
   abrirFolha(
@@ -2311,6 +2342,7 @@ function formProduto(produto){
     '</div>'+
     '<div class="sugestao" id="f-sugestao"></div>'+
     blocoCustos(produto)+
+    (produto && dono() ? '<div class="hist-notas"><button class="btn fraco largo" data-acao="verEntradas" data-p="'+produto.id+'" type="button">Ver notas de entrada</button><div id="histNotas"></div></div>' : '')+
     '<div class="linha"><label>Grade de tamanhos</label><div class="grade-edit" id="gradeEdit">'+
       p.grade.map(g => linhaGrade(g.tam,g.qtd)).join('')+'</div>'+
       '<button class="btn fraco largo" data-acao="addTam" type="button">Adicionar tamanho</button></div>'+
@@ -2622,6 +2654,7 @@ document.addEventListener('click', async e => {
   if (acao === 'novo') formProduto(null);
   if (acao === 'chip' && produto) folhaChip(produto, alvo.dataset.t);
   if (acao === 'editar' && produto) formProduto(produto);
+  if (acao === 'verEntradas') await verEntradas(alvo.dataset.p, alvo);
   if (acao === 'fechar') fecharFolha();
   if (acao === 'novaPessoa') formPessoa();
   if (acao === 'importarNf') document.getElementById('arquivoNf').click();

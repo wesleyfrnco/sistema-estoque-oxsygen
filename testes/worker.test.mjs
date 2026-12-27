@@ -416,4 +416,25 @@ r = await req('/api/movimentos', { metodo:'POST', corpo:{
   tipo:'entrada', produtoId:'p2', tam:'M', qtd:1, valor:31 } });
 ok('entrada manual "Chegou mercadoria" intacta', r.status === 200 && estoque('p2','M') === antesManual + 1);
 
+// histórico de notas de entrada por peça
+const f5001 = um("SELECT id FROM produtos WHERE ref='F5001'").id;
+r = await req('/api/importar', { metodo:'POST', corpo: Object.assign({}, nota, { chave:'9'.repeat(44), numero:'777',
+  itens:[Object.assign({}, nota.itens[0], { qtd:3, custo:28 }), Object.assign({}, nota.itens[0], { cprod:'F5001.G.003', tam:'G', qtd:1, custo:28 })] }) });
+r = await req('/api/produtos/' + f5001 + '/entradas');
+const h777 = r.dados.entradas.find(e => e.numero === '777');
+ok('histórico: uma linha por nota', r.status === 200 && r.dados.entradas.length === 2);
+ok('histórico: custo, grade e total da nota', h777.custo === 28 && h777.pecas === 4 && h777.total === 112 &&
+  h777.grade.map(g => g.qtd + g.tam).join() === '3M,1G');
+sql("UPDATE movimentos SET nota_chave = '' WHERE produto_id = ?", f5001);
+r = await req('/api/produtos/' + f5001 + '/entradas');
+ok('histórico: entradas antigas nunca recebem nota errada', r.dados.entradas.every(e => !e.numero || (e.numero === '777') === (e.custo === 28)));
+sql("UPDATE notas SET importada_em = '2026-10-01T10:00:00.500Z' WHERE numero = '777'");
+sql("UPDATE movimentos SET ts = '2026-10-01T10:00:00.000Z' WHERE produto_id = ? AND custo_unit = 28", f5001);
+r = await req('/api/produtos/' + f5001 + '/entradas');
+ok('histórico: nota antiga deduzida pelo instante', r.dados.entradas.find(e => e.custo === 28).numero === '777');
+r = await req('/api/produtos/p2/entradas');
+ok('histórico: entrada avulsa sem nota', r.dados.entradas.some(e => e.origem === 'avulsa' && e.custo === 31 && !e.numero));
+r = await req('/api/produtos/p2/entradas', { token:'tok-vend' });
+ok('histórico: vendedora não vê', r.status === 403);
+
 console.log('\n' + passaram + ' testes passaram.');
