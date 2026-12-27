@@ -1294,6 +1294,10 @@ let mapaItens = {};
 
 const CORES_FORN = {'003':'Preto','170':'Eclipse','189':'Barollo','192':'Coffee','193':'Natural','194':'Verdinho','196':'Grape',
   'V22':'Verdinho/Natural','V23':'Eclipse/Natural','V24':'Coffee/Natural','V25':'Preto/Natural'};
+// nome da cor -> código, para a entrada sem nota separar as cores da mesma referência
+const COD_POR_COR = Object.assign({ branco:'001', azuri:'195', 'café':'192', cafe:'192' },
+  Object.fromEntries(Object.entries(CORES_FORN).map(([cod,nome]) => [nome.toLowerCase(), cod])));
+const codDaCor = cor => COD_POR_COR[String(cor||'').trim().toLowerCase()] || '';
 const capitaliza = t => t.toLowerCase().replace(/^./, c => c.toUpperCase());
 const tituloCor = t => t.toLowerCase().replace(/(^|\/)(\S)/g, (m, a, c) => a + c.toUpperCase());
 
@@ -1504,7 +1508,7 @@ const novaLinhaEntrada = () => ({ nome:'', cor:'', ref:'', custo:'', preco:'', p
   grade:[{ tam:'P', qtd:0 }, { tam:'M', qtd:0 }, { tam:'G', qtd:0 }] });
 
 function existenteEntrada(linha){
-  return produtoExistente({ nome: linha.nome, cor: linha.cor, ref: linha.ref, corCod: '' });
+  return produtoExistente({ nome: linha.nome, cor: linha.cor, ref: linha.ref, corCod: codDaCor(linha.cor) });
 }
 function precoEntrada(linha){
   const p = existenteEntrada(linha);
@@ -1622,7 +1626,7 @@ async function confirmarEntradaSemNota(botao){
       if (tam && qtd > 0) porTam[tam] = (porTam[tam] || 0) + qtd;
     });
     Object.entries(porTam).forEach(([tam,qtd]) => itens.push({
-      nome:l.nome.trim(), cor:l.cor.trim(), corHex:corHex(l.cor), ref:l.ref.trim().toUpperCase(),
+      nome:l.nome.trim(), cor:l.cor.trim(), corHex:corHex(l.cor), corCod:codDaCor(l.cor), ref:l.ref.trim().toUpperCase(),
       tam, qtd, custo:num(l.custo), preco:num(l.preco) }));
   });
   botao.disabled = true;
